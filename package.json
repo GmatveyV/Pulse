@@ -1,0 +1,30 @@
+{
+  "name": "krug-social-network",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Социальная сеть «Pulse» — Express, SQLite и vanilla SPA",
+  "main": "server.js",
+  "scripts": {
+    "start": "node start.js",
+    "dev": "node start.js --watch"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "better-sqlite3": "^11.7.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-session": "^1.18.1",
+    "multer": "^2.0.2",
+    "nodemailer": "^10.6.4",
+    "sharp": "^0.35.6",
+    "ws": "^8.18.0"
+  },
+  "allowScripts": {
+    "bcrypt@6.0.0": true,
+    "sharp@0.35.6": true,
+    "better-sqlite3@11.10.0": true
+  }
+}
