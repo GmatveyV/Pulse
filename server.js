@@ -109,14 +109,71 @@ CREATE TABLE IF NOT EXISTS feed_sources (
  kind TEXT NOT NULL CHECK(kind IN ('reddit','vk')), source TEXT NOT NULL,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(tab_id,kind,source)
 );
+CREATE TABLE IF NOT EXISTS user_settings (
+ user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+ dm_policy TEXT NOT NULL DEFAULT 'friends' CHECK(dm_policy IN ('friends','none')),
+ story_visibility TEXT NOT NULL DEFAULT 'friends' CHECK(story_visibility IN ('friends','public')),
+ notify_messages INTEGER NOT NULL DEFAULT 1, notify_social INTEGER NOT NULL DEFAULT 1,
+ sound_enabled INTEGER NOT NULL DEFAULT 1, quiet_enabled INTEGER NOT NULL DEFAULT 0,
+ quiet_start TEXT NOT NULL DEFAULT '22:00', quiet_end TEXT NOT NULL DEFAULT '08:00',
+ onboarding_completed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS user_interests (
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ interest TEXT NOT NULL, PRIMARY KEY(user_id,interest)
+);
+CREATE TABLE IF NOT EXISTS group_interests (
+ group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+ interest TEXT NOT NULL, PRIMARY KEY(group_id,interest)
+);
+CREATE TABLE IF NOT EXISTS posts (
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ body TEXT NOT NULL DEFAULT '', media TEXT,
+ visibility TEXT NOT NULL DEFAULT 'friends' CHECK(visibility IN ('public','friends','private')),
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS post_reactions (
+ post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(post_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS post_comments (
+ id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS saved_posts (
+ user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id,post_id)
+);
+CREATE TABLE IF NOT EXISTS blocks (
+ blocker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ blocked_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(blocker_id,blocked_id),
+ CHECK(blocker_id<>blocked_id)
+);
+CREATE TABLE IF NOT EXISTS reports (
+ id INTEGER PRIMARY KEY, reporter_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ target_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+ post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+ reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','reviewed','closed')),
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ CHECK((target_user_id IS NOT NULL) OR (post_id IS NOT NULL))
+);
 CREATE INDEX IF NOT EXISTS messages_direct_idx ON messages(sender_id,recipient_id,created_at);
 CREATE INDEX IF NOT EXISTS messages_inbox_idx ON messages(recipient_id,read_at,created_at);
 CREATE INDEX IF NOT EXISTS messages_group_idx ON messages(group_id,created_at);
 CREATE INDEX IF NOT EXISTS stories_expiry_idx ON stories(expires_at);
 CREATE INDEX IF NOT EXISTS notifications_user_idx ON notifications(user_id,read_at);
 CREATE INDEX IF NOT EXISTS friends_recipient_idx ON friends(to_user,status,from_user);
+CREATE INDEX IF NOT EXISTS posts_feed_idx ON posts(visibility,created_at DESC);
+CREATE INDEX IF NOT EXISTS post_comments_post_idx ON post_comments(post_id,id DESC);
+CREATE INDEX IF NOT EXISTS reports_queue_idx ON reports(status,created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS users_name_unique ON users(name COLLATE NOCASE);
 `);
+db.prepare(`INSERT OR IGNORE INTO user_settings(user_id,onboarding_completed)
+ SELECT id,1 FROM users`).run();
 
 class SQLiteSessionStore extends session.Store {
  get(sid, cb) {
@@ -183,6 +240,9 @@ const interestMap = {
  'программ': ['Программирование', 'programming', 'technology'], 'код': ['Программирование', 'programming', 'technology'], 'разработ': ['Программирование', 'programming', 'technology'], 'айти': ['Технологии', 'technology', 'technology'],
  'игр': ['Игры', 'gaming', 'technology'], 'геймер': ['Игры', 'gaming', 'technology'], 'кино': ['Кино', 'movies', 'entertainment'], 'фильм': ['Кино', 'movies', 'entertainment'], 'музык': ['Музыка', 'Music', 'entertainment'], 'фото': ['Фотография', 'photography', 'entertainment'], 'путеше': ['Путешествия', 'travel', 'travel'], 'книг': ['Книги', 'books', 'entertainment'], 'спорт': ['Спорт', 'sports', 'sports'], 'дизайн': ['Дизайн', 'design', 'technology'], 'искусств': ['Искусство', 'Art', 'entertainment'], 'наук': ['Наука', 'science', 'science'], 'кулин': ['Кулинария', 'Cooking', 'food'], 'животн': ['Животные', 'AnimalsBeingBros', 'animals']
 };
+const interestFeedMap = {
+ 'Технологии':{reddit:'technology'},'Игры':{reddit:'gaming'},'Музыка':{reddit:'Music'},'Кино':{reddit:'movies'},'Спорт':{reddit:'sports'},'Искусство':{reddit:'Art'},'Дизайн':{reddit:'design'},'Наука':{reddit:'science'},'Книги':{reddit:'books'},'Путешествия':{reddit:'travel'},'Фотография':{reddit:'photography'},'Кулинария':{reddit:'Cooking'}
+};
 const nowSql = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 const safe = (v, max = 1000) => String(v ?? '').trim().slice(0, max);
 const publicUser = (u, hidden = false) => ({ id: u.id, name: u.name, username: u.username, avatar: u.avatar, bio: hidden ? '' : u.bio, hidden: !!u.hidden });
@@ -191,9 +251,38 @@ const friendStatus = (a, b) => {
  const row = db.prepare('SELECT from_user,status FROM friends WHERE (from_user=? AND to_user=?) OR (from_user=? AND to_user=?) ORDER BY id DESC LIMIT 1').get(a, b, b, a);
  if (!row || row.status === 'declined') return 'none'; if (row.status === 'accepted') return 'friends'; return row.from_user === a ? 'outgoing' : 'incoming';
 };
-const notify = (userId, type, refId, text) => db.prepare('INSERT INTO notifications(user_id,type,ref_id,text) VALUES(?,?,?,?)').run(userId, type, String(refId), safe(text, 300));
+const isBlocked = (a, b) => !!db.prepare('SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)').get(a, b, b, a);
+const INTEREST_OPTIONS = ['Технологии','Игры','Музыка','Кино','Спорт','Искусство','Дизайн','Наука','Книги','Путешествия','Фотография','Кулинария'];
+const settingsFor = userId => {
+ db.prepare('INSERT OR IGNORE INTO user_settings(user_id) VALUES(?)').run(userId);
+ return db.prepare('SELECT * FROM user_settings WHERE user_id=?').get(userId);
+};
+const userInterests = userId => db.prepare('SELECT interest FROM user_interests WHERE user_id=? ORDER BY interest').all(userId).map(x => x.interest);
+const settingsDto = userId => {
+ const s = settingsFor(userId);
+ return { dmPolicy:s.dm_policy, storyVisibility:s.story_visibility, notifyMessages:!!s.notify_messages, notifySocial:!!s.notify_social, soundEnabled:!!s.sound_enabled, quietEnabled:!!s.quiet_enabled, quietStart:s.quiet_start, quietEnd:s.quiet_end, onboardingCompleted:!!s.onboarding_completed, interests:userInterests(userId) };
+};
+const canViewPost = (post, viewer) => {
+ if (!post || isBlocked(viewer, post.user_id)) return false;
+ if (post.user_id === viewer) return true;
+ const owner = db.prepare('SELECT hidden FROM users WHERE id=?').get(post.user_id), friend = isFriend(viewer, post.user_id);
+ if (!owner || (owner.hidden && !friend)) return false;
+ return post.visibility === 'public' || (post.visibility === 'friends' && friend);
+};
+const canViewStory = (story, viewer) => {
+ if (!story || isBlocked(viewer, story.user_id)) return false;
+ if (story.user_id === viewer) return true;
+ const owner = db.prepare('SELECT hidden FROM users WHERE id=?').get(story.user_id), friend = isFriend(viewer, story.user_id);
+ if (!owner || (owner.hidden && !friend)) return false;
+ return friend || settingsFor(story.user_id).story_visibility === 'public';
+};
+const notify = (userId, type, refId, text) => {
+ const pref = settingsFor(userId), category = ['message','group_message','missed_call'].includes(type) ? 'notify_messages' : 'notify_social';
+ if (!pref[category]) return;
+ return db.prepare('INSERT INTO notifications(user_id,type,ref_id,text) VALUES(?,?,?,?)').run(userId, type, String(refId), safe(text, 300));
+};
 const requireAuth = (req, res, next) => req.session.userId ? next() : res.status(401).json({ error: 'Войдите в аккаунт, чтобы продолжить.' });
-const requireFriendOrPublic = (viewer, target) => !target.hidden || viewer === target.id || isFriend(viewer, target.id);
+const requireFriendOrPublic = (viewer, target) => !isBlocked(viewer, target.id) && (!target.hidden || viewer === target.id || isFriend(viewer, target.id));
 const rateLimit = (map, key, max, period) => {
  const now = Date.now();
  if (!map.has(key) && map.size >= 10000) {
@@ -235,16 +324,17 @@ async function saveImage(file, kind) {
 // A protected media route makes story photos follow the same friend rules as story data.
 app.get('/media/:file', requireAuth, (req, res) => {
  const filename = path.basename(req.params.file);
- if (filename !== req.params.file || !/^(avatar|story|group)-[a-f0-9-]+\.webp$/.test(filename)) return res.sendStatus(404);
+ if (filename !== req.params.file || !/^(avatar|story|group|post)-[a-f0-9-]+\.webp$/.test(filename)) return res.sendStatus(404);
  const filePath = path.join(UPLOAD_DIR, filename);
  if (!fs.existsSync(filePath)) return res.sendStatus(404);
  if (filename.startsWith('story-')) {
   const story = db.prepare('SELECT user_id FROM stories WHERE media=? AND expires_at>?').get(`/media/${filename}`, Date.now());
   const attachment = db.prepare('SELECT sender_id,recipient_id,group_id FROM messages WHERE attachment=?').get(`/media/${filename}`);
-  const allowed = story && (story.user_id === req.session.userId || isFriend(story.user_id, req.session.userId));
+  const allowed = story && canViewStory(story,req.session.userId);
   const messageAllowed = attachment && (attachment.recipient_id ? [attachment.sender_id,attachment.recipient_id].includes(req.session.userId) : !!groupRole(attachment.group_id,req.session.userId));
   if (!allowed && !messageAllowed) return res.sendStatus(403);
  }
+ if(filename.startsWith('post-')){const post=db.prepare('SELECT user_id,visibility FROM posts WHERE media=?').get(`/media/${filename}`);if(!canViewPost(post,req.session.userId))return res.sendStatus(403);}
  if(filename.startsWith('group-')){const group=db.prepare('SELECT id,visibility FROM groups WHERE avatar=?').get(`/media/${filename}`);if(!group||(group.visibility==='closed'&&!groupRole(group.id,req.session.userId)))return res.sendStatus(403);}
  res.sendFile(filePath);
 });
@@ -258,7 +348,10 @@ function addMessage({ sender, recipient = null, group = null, body = '', attachm
 }
 function directAllowed(a, b) {
  const target = db.prepare('SELECT id,hidden FROM users WHERE id=?').get(b);
- return !!target && requireFriendOrPublic(a, target);
+ if(!target||a===b||isBlocked(a,b))return false;
+ const friend=isFriend(a,b),policy=settingsFor(b).dm_policy;
+ if(target.hidden&&!friend)return false;
+ return policy==='friends'&&friend;
 }
 function groupRole(groupId, userId) { return db.prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?').get(groupId, userId)?.role || null; }
 function groupCanSee(groupId, userId) { const g = db.prepare('SELECT visibility FROM groups WHERE id=?').get(groupId); return !!g && (g.visibility === 'open' || !!groupRole(groupId, userId)); }
@@ -301,6 +394,7 @@ app.post('/api/auth/verify', async (req, res) => {
  }
  try {
   const info = db.prepare('INSERT INTO users(name,username,email,password_hash) VALUES(?,?,?,?)').run(row.name, row.username, email, row.password_hash);
+  db.prepare('INSERT OR IGNORE INTO user_settings(user_id) VALUES(?)').run(Number(info.lastInsertRowid));
   db.prepare('DELETE FROM email_codes WHERE email=?').run(email);
   req.session.regenerate(err => {
    if (err) return res.status(500).json({ error: 'Не удалось создать сессию. Попробуйте войти.' });
@@ -331,7 +425,26 @@ app.get('/api/me', requireAuth, (req, res) => {
  const unreadMessages = db.prepare(`SELECT COUNT(*) n FROM messages m WHERE m.recipient_id=? AND m.read_at IS NULL
   UNION ALL SELECT COUNT(*) n FROM messages m JOIN group_members gm ON gm.group_id=m.group_id AND gm.user_id=? WHERE m.sender_id<>? AND NOT EXISTS(SELECT 1 FROM message_reads mr WHERE mr.message_id=m.id AND mr.user_id=?)`).all(user.id,user.id,user.id,user.id).reduce((a,x)=>a+x.n,0);
  const unreadNotifications = db.prepare('SELECT COUNT(*) n FROM notifications WHERE user_id=? AND read_at IS NULL').get(user.id).n;
- res.json({ user: publicUser(user), unreadMessages, unreadNotifications, sound: req.session.sound !== false });
+ const settings = settingsDto(user.id);
+ res.json({ user: publicUser(user), unreadMessages, unreadNotifications, sound:settings.soundEnabled, settings });
+});
+
+app.get('/api/settings', requireAuth, (req,res) => res.json({settings:settingsDto(req.session.userId)}));
+app.put('/api/settings', requireAuth, (req,res) => {
+ const id=req.session.userId,current=settingsFor(id),body=req.body||{};
+ const dmPolicy=['friends','none'].includes(body.dmPolicy)?body.dmPolicy:current.dm_policy;
+ const storyVisibility=['friends','public'].includes(body.storyVisibility)?body.storyVisibility:current.story_visibility;
+ const asBool=(value,fallback)=>value===true||value==='true'||value==='on'||value===1?1:value===false||value==='false'||value===0?0:fallback;
+ const quietStart=/^([01]\d|2[0-3]):[0-5]\d$/.test(String(body.quietStart||''))?String(body.quietStart):current.quiet_start;
+ const quietEnd=/^([01]\d|2[0-3]):[0-5]\d$/.test(String(body.quietEnd||''))?String(body.quietEnd):current.quiet_end;
+ const completed=asBool(body.onboardingCompleted,current.onboarding_completed);
+ db.prepare(`UPDATE user_settings SET dm_policy=?,story_visibility=?,notify_messages=?,notify_social=?,sound_enabled=?,quiet_enabled=?,quiet_start=?,quiet_end=?,onboarding_completed=? WHERE user_id=?`).run(
+  dmPolicy,storyVisibility,asBool(body.notifyMessages,current.notify_messages),asBool(body.notifySocial,current.notify_social),asBool(body.soundEnabled,current.sound_enabled),asBool(body.quietEnabled,current.quiet_enabled),quietStart,quietEnd,completed,id);
+ if(Array.isArray(body.interests)){
+  const interests=[...new Set(body.interests.map(x=>safe(x,40)).filter(x=>INTEREST_OPTIONS.includes(x)))].slice(0,8);
+  const replace=db.transaction(()=>{db.prepare('DELETE FROM user_interests WHERE user_id=?').run(id);const insert=db.prepare('INSERT INTO user_interests(user_id,interest) VALUES(?,?)');for(const interest of interests)insert.run(id,interest);});replace();
+ }
+ res.json({settings:settingsDto(id)});
 });
 
 // Profile and discovery.
@@ -350,18 +463,60 @@ app.put('/api/profile', requireAuth, upload.single('avatar'), async (req, res) =
 });
 app.get('/api/users/search', requireAuth, (req, res) => {
  const q = safe(req.query.q, 40).replace(/^@/, ''); if (q.length < 2) return res.json({ users: [] });
- const rows = db.prepare('SELECT * FROM users WHERE username LIKE ? COLLATE NOCASE AND id<>? LIMIT 20').all(`${q}%`, req.session.userId);
+ const rows = db.prepare(`SELECT * FROM users u WHERE (username LIKE ? COLLATE NOCASE OR name LIKE ? COLLATE NOCASE) AND id<>?
+  AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=u.id) OR (b.blocker_id=u.id AND b.blocked_id=?)) LIMIT 20`).all(`%${q}%`,`%${q}%`,req.session.userId,req.session.userId,req.session.userId);
  res.json({ users: rows.map(u => ({ ...publicUser(u, u.hidden && !isFriend(req.session.userId, u.id)), friendship: friendStatus(req.session.userId, u.id) })) });
 });
 app.get('/api/users/:id', requireAuth, (req, res) => {
  const user = db.prepare('SELECT * FROM users WHERE id=?').get(Number(req.params.id)); if (!user) return res.status(404).json({ error: 'Пользователь не найден.' });
+ if(isBlocked(req.session.userId,user.id))return res.status(404).json({error:'Профиль недоступен.'});
  const canSeeDetails = requireFriendOrPublic(req.session.userId, user);
- res.json({ user: publicUser(user, user.hidden && !canSeeDetails), friendship: friendStatus(req.session.userId, user.id), friends: canSeeDetails ? db.prepare("SELECT u.id,u.name,u.username,u.avatar FROM friends f JOIN users u ON u.id=CASE WHEN f.from_user=? THEN f.to_user ELSE f.from_user END WHERE (f.from_user=? OR f.to_user=?) AND f.status='accepted'").all(user.id, user.id, user.id) : [] });
+ res.json({ user: publicUser(user, user.hidden && !canSeeDetails), friendship: friendStatus(req.session.userId, user.id), blockedByMe:!!db.prepare('SELECT 1 FROM blocks WHERE blocker_id=? AND blocked_id=?').get(req.session.userId,user.id), friends: canSeeDetails ? db.prepare("SELECT u.id,u.name,u.username,u.avatar FROM friends f JOIN users u ON u.id=CASE WHEN f.from_user=? THEN f.to_user ELSE f.from_user END WHERE (f.from_user=? OR f.to_user=?) AND f.status='accepted'").all(user.id, user.id, user.id) : [] });
 });
+
+app.get('/api/search',requireAuth,(req,res)=>{
+ const me=req.session.userId,q=safe(req.query.q,60).replace(/^@/,'');if(q.length<2)return res.json({users:[],groups:[]});
+ const users=db.prepare(`SELECT * FROM users u WHERE (u.username LIKE ? COLLATE NOCASE OR u.name LIKE ? COLLATE NOCASE) AND u.id<>?
+  AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=u.id) OR (b.blocker_id=u.id AND b.blocked_id=?))
+  ORDER BY CASE WHEN u.username LIKE ? COLLATE NOCASE THEN 0 ELSE 1 END,u.name LIMIT 8`).all(`%${q}%`,`%${q}%`,me,me,me,`${q}%`)
+  .map(u=>({...publicUser(u,u.hidden&&!isFriend(me,u.id)),friendship:friendStatus(me,u.id)}));
+ const groups=db.prepare(`SELECT g.id,g.name,g.description,g.avatar,g.visibility,
+  (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) member_count
+  FROM groups g WHERE g.name LIKE ? COLLATE NOCASE AND (g.visibility='open' OR EXISTS(SELECT 1 FROM group_members gm WHERE gm.group_id=g.id AND gm.user_id=?))
+  ORDER BY g.name LIMIT 6`).all(`%${q}%`,me);
+ res.json({users,groups});
+});
+app.get('/api/discovery',requireAuth,(req,res)=>{
+ const me=req.session.userId;
+ const users=db.prepare(`SELECT u.id,u.name,u.username,u.avatar,u.bio,
+  (SELECT COUNT(*) FROM user_interests mine JOIN user_interests theirs ON theirs.interest=mine.interest WHERE mine.user_id=? AND theirs.user_id=u.id) shared
+  FROM users u WHERE u.id<>? AND u.hidden=0
+  AND NOT EXISTS(SELECT 1 FROM friends f WHERE f.status='accepted' AND ((f.from_user=? AND f.to_user=u.id) OR (f.from_user=u.id AND f.to_user=?)))
+  AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=u.id) OR (b.blocker_id=u.id AND b.blocked_id=?))
+  ORDER BY shared DESC,u.created_at DESC LIMIT 8`).all(me,me,me,me,me,me);
+ const groups=db.prepare(`SELECT g.id,g.name,g.description,g.avatar,
+  (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id=g.id) member_count,
+  (SELECT COUNT(*) FROM group_interests gi JOIN user_interests ui ON ui.interest=gi.interest WHERE gi.group_id=g.id AND ui.user_id=?) shared
+  FROM groups g WHERE g.visibility='open' AND NOT EXISTS(SELECT 1 FROM group_members gm WHERE gm.group_id=g.id AND gm.user_id=?)
+  ORDER BY shared DESC,g.created_at DESC LIMIT 6`).all(me,me);
+ res.json({users,groups,interests:userInterests(me)});
+});
+app.get('/api/blocks',requireAuth,(req,res)=>{
+ const users=db.prepare('SELECT u.id,u.name,u.username,u.avatar FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY b.created_at DESC').all(req.session.userId);
+ res.json({users});
+});
+app.post('/api/users/:id/block',requireAuth,(req,res)=>{
+ const me=req.session.userId,target=Number(req.params.id);if(!target||target===me)return res.status(400).json({error:'Нельзя заблокировать этот аккаунт.'});
+ if(!db.prepare('SELECT 1 FROM users WHERE id=?').get(target))return res.status(404).json({error:'Пользователь не найден.'});
+ const block=db.transaction(()=>{db.prepare('INSERT OR IGNORE INTO blocks(blocker_id,blocked_id) VALUES(?,?)').run(me,target);db.prepare('DELETE FROM friends WHERE (from_user=? AND to_user=?) OR (from_user=? AND to_user=?)').run(me,target,target,me);});block();
+ res.json({ok:true});
+});
+app.delete('/api/users/:id/block',requireAuth,(req,res)=>{db.prepare('DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?').run(req.session.userId,Number(req.params.id));res.json({ok:true});});
 
 // Friendship requests.
 app.post('/api/friends/request', requireAuth, (req, res) => {
  const to = Number(req.body.userId); if (!to || to === req.session.userId || !db.prepare('SELECT 1 FROM users WHERE id=?').get(to)) return res.status(404).json({ error: 'Пользователь не найден.' });
+ if(isBlocked(req.session.userId,to))return res.status(403).json({error:'Заявку отправить нельзя.'});
  const state = friendStatus(req.session.userId, to); if (state === 'friends') return res.status(409).json({ error: 'Вы уже друзья.' });
  if (state === 'incoming') { db.prepare("UPDATE friends SET status='accepted' WHERE (from_user=? AND to_user=?) OR (from_user=? AND to_user=?)").run(to, req.session.userId, req.session.userId, to); notify(to, 'friend', req.session.userId, 'Заявка в друзья принята.'); return res.json({ friendship: 'friends' }); }
  db.prepare("INSERT INTO friends(from_user,to_user,status) VALUES(?,?,'pending') ON CONFLICT(from_user,to_user) DO UPDATE SET status='pending'").run(req.session.userId, to);
@@ -390,7 +545,7 @@ app.get('/api/chats', requireAuth, (req, res) => {
   (SELECT created_at FROM messages m WHERE m.group_id=g.id ORDER BY m.id DESC LIMIT 1) at,
   (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id AND m.sender_id<>? AND NOT EXISTS(SELECT 1 FROM message_reads mr WHERE mr.message_id=m.id AND mr.user_id=?)) unread
   FROM groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.user_id=? AND EXISTS(SELECT 1 FROM messages m WHERE m.group_id=g.id)`).all(id,id,id);
- res.json({ chats: [...dm.map(u => ({ ...u, type: 'direct', name: u.hidden && !isFriend(id,u.id) ? u.name : u.name })), ...gs.map(g => ({ ...g, type: 'group' }))].sort((a,b) => (b.at || '').localeCompare(a.at || '')) });
+ res.json({ chats: [...dm.filter(u=>!isBlocked(id,u.id)).map(u => ({ ...u, type: 'direct', name: u.name })), ...gs.map(g => ({ ...g, type: 'group' }))].sort((a,b) => (b.at || '').localeCompare(a.at || '')) });
 });
 app.get('/api/chats/direct/:id', requireAuth, (req, res) => {
  const me = req.session.userId, peer = Number(req.params.id); if (!directAllowed(me, peer)) return res.status(403).json({ error: 'Переписываться со скрытым профилем могут только друзья.' });
@@ -425,7 +580,8 @@ app.get('/api/notifications', requireAuth, (req, res) => {
  const groups = db.prepare("SELECT gi.id,gi.group_id ref_id,g.name,gi.created_at FROM group_invites gi JOIN groups g ON g.id=gi.group_id WHERE gi.to_user=? AND gi.status='pending'").all(id).map(x => ({ type: 'group_invite', ref_id: String(x.ref_id), text: `Приглашение в группу «${x.name}»`, created_at: x.created_at, read_at: null }));
  const unreadMessages = db.prepare(`SELECT m.sender_id ref_id,u.name,u.username,COUNT(*) count,MAX(m.created_at) created_at FROM messages m JOIN users u ON u.id=m.sender_id WHERE m.recipient_id=? AND m.read_at IS NULL GROUP BY m.sender_id`).all(id).map(x => ({ type: 'message', ref_id: String(x.ref_id), text: `${x.name}: ${x.count} непрочитанных сообщений`, created_at: x.created_at, read_at: null }));
  const unreadGroupMessages=db.prepare(`SELECT g.id ref_id,g.name,COUNT(*) count,MAX(m.created_at) created_at FROM messages m JOIN groups g ON g.id=m.group_id JOIN group_members gm ON gm.group_id=g.id AND gm.user_id=? WHERE m.sender_id<>? AND NOT EXISTS(SELECT 1 FROM message_reads mr WHERE mr.message_id=m.id AND mr.user_id=?) GROUP BY g.id`).all(id,id,id).map(x=>({type:'group_message',ref_id:String(x.ref_id),text:`${x.count} новых сообщений в группе «${x.name}»`,created_at:x.created_at,read_at:null}));
- res.json({ notifications: [...incoming, ...groups, ...unreadMessages, ...unreadGroupMessages, ...items].sort((a,b) => b.created_at.localeCompare(a.created_at)) });
+ const pref=settingsFor(id),isMessage=n=>['message','group_message','missed_call'].includes(n.type),visible=[...(pref.notify_social?incoming:[]),...(pref.notify_social?groups:[]),...(pref.notify_messages?unreadMessages:[]),...(pref.notify_messages?unreadGroupMessages:[]),...items.filter(n=>isMessage(n)?pref.notify_messages:pref.notify_social)];
+ res.json({ notifications: visible.sort((a,b) => b.created_at.localeCompare(a.created_at)) });
 });
 app.post('/api/notifications/read', requireAuth, (req, res) => { const id=req.session.userId,at=nowSql();db.prepare('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL').run(at,id);db.prepare('UPDATE messages SET read_at=? WHERE recipient_id=? AND read_at IS NULL').run(at,id);db.prepare('INSERT OR IGNORE INTO message_reads(message_id,user_id) SELECT m.id,? FROM messages m JOIN group_members gm ON gm.group_id=m.group_id AND gm.user_id=? WHERE m.sender_id<>?').run(id,id,id);res.json({ ok: true }); });
 app.post('/api/notifications/:type/:ref/read',requireAuth,(req,res)=>{
@@ -440,10 +596,10 @@ app.post('/api/notifications/:type/:ref/read',requireAuth,(req,res)=>{
 // Stories: only friends can see one another's stories; active for 24 hours.
 app.get('/api/stories', requireAuth, (req, res) => {
  db.prepare('DELETE FROM stories WHERE expires_at<=?').run(Date.now()); const me = req.session.userId;
- const ids = db.prepare("SELECT CASE WHEN from_user=? THEN to_user ELSE from_user END id FROM friends WHERE status='accepted' AND (from_user=? OR to_user=?) UNION SELECT ? id").all(me,me,me,me).map(x=>x.id);
+ const ids = db.prepare("SELECT CASE WHEN from_user=? THEN to_user ELSE from_user END id FROM friends WHERE status='accepted' AND (from_user=? OR to_user=?) UNION SELECT ? id UNION SELECT u.id FROM users u JOIN user_settings s ON s.user_id=u.id WHERE u.hidden=0 AND s.story_visibility='public'").all(me,me,me,me).map(x=>x.id);
  if (!ids.length) return res.json({ stories: [] }); const qs = ids.map(()=>'?').join(',');
  const rows = db.prepare(`SELECT s.*,u.name,u.username,u.avatar,(SELECT COUNT(*) FROM story_views v WHERE v.story_id=s.id AND v.user_id=?) viewed,(SELECT COUNT(*) FROM story_likes l WHERE l.story_id=s.id AND l.user_id=?) liked FROM stories s JOIN users u ON u.id=s.user_id WHERE s.expires_at>? AND s.user_id IN (${qs}) ORDER BY s.created_at`).all(me,me,Date.now(),...ids);
- res.json({ stories: rows });
+ res.json({ stories: rows.filter(s=>canViewStory(s,me)) });
 });
 app.post('/api/stories', requireAuth, upload.single('image'), async (req, res) => {
  const body = safe(req.body.body, 500); if (!req.file && !body) return res.status(400).json({ error: 'Добавьте фото или текст истории.' });
@@ -451,11 +607,11 @@ app.post('/api/stories', requireAuth, upload.single('image'), async (req, res) =
  catch (e) { res.status(e.status || 400).json({ error: e.message || 'Не удалось сохранить историю.' }); }
 });
 app.post('/api/stories/:id/view', requireAuth, (req, res) => {
- const row = db.prepare('SELECT * FROM stories WHERE id=? AND expires_at>?').get(Number(req.params.id), Date.now()); if (!row || (row.user_id !== req.session.userId && !isFriend(row.user_id, req.session.userId))) return res.status(404).json({ error: 'История недоступна.' });
+ const row = db.prepare('SELECT * FROM stories WHERE id=? AND expires_at>?').get(Number(req.params.id), Date.now()); if (!canViewStory(row,req.session.userId)) return res.status(404).json({ error: 'История недоступна.' });
  db.prepare('INSERT OR IGNORE INTO story_views(story_id,user_id) VALUES(?,?)').run(row.id, req.session.userId); res.json({ ok: true });
 });
 app.post('/api/stories/:id/like', requireAuth, (req, res) => {
- const row = db.prepare('SELECT * FROM stories WHERE id=? AND expires_at>?').get(Number(req.params.id), Date.now()); if (!row || (row.user_id !== req.session.userId && !isFriend(row.user_id, req.session.userId))) return res.status(404).json({ error: 'История недоступна.' });
+ const row = db.prepare('SELECT * FROM stories WHERE id=? AND expires_at>?').get(Number(req.params.id), Date.now()); if (!canViewStory(row,req.session.userId)) return res.status(404).json({ error: 'История недоступна.' });
  db.prepare('INSERT OR IGNORE INTO story_likes(story_id,user_id) VALUES(?,?)').run(row.id, req.session.userId); res.json({ ok: true });
 });
 app.delete('/api/stories/:id', requireAuth, (req, res) => { const result = db.prepare('DELETE FROM stories WHERE id=? AND user_id=?').run(Number(req.params.id), req.session.userId); result.changes ? res.json({ ok: true }) : res.status(404).json({ error: 'История не найдена.' }); });
@@ -470,7 +626,7 @@ app.get('/api/groups', requireAuth, (req, res) => {
 });
 app.post('/api/groups', requireAuth, upload.single('avatar'), async (req, res) => {
  const name = safe(req.body.name, 80), description = safe(req.body.description, 500), visibility = req.body.visibility === 'closed' ? 'closed' : 'open'; if (!name) return res.status(400).json({ error: 'Введите название группы.' });
- try { const avatar = req.file ? await saveImage(req.file, 'group') : null; const create = db.transaction(() => { const g = db.prepare('INSERT INTO groups(name,description,avatar,visibility,owner_id) VALUES(?,?,?,?,?)').run(name,description,avatar,visibility,req.session.userId); db.prepare("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner')").run(g.lastInsertRowid,req.session.userId); return Number(g.lastInsertRowid); }); res.json({ id: create() }); }
+ try { const avatar = req.file ? await saveImage(req.file, 'group') : null;const topics=[...new Set(safe(req.body.interests,200).split(/[,;]/).map(x=>INTEREST_OPTIONS.find(i=>i.toLowerCase()===x.trim().toLowerCase())).filter(Boolean))].slice(0,4); const create = db.transaction(() => { const g = db.prepare('INSERT INTO groups(name,description,avatar,visibility,owner_id) VALUES(?,?,?,?,?)').run(name,description,avatar,visibility,req.session.userId); db.prepare("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner')").run(g.lastInsertRowid,req.session.userId);const add=db.prepare('INSERT OR IGNORE INTO group_interests(group_id,interest) VALUES(?,?)');for(const topic of topics)add.run(g.lastInsertRowid,topic);return Number(g.lastInsertRowid); }); res.json({ id: create() }); }
  catch(e) { res.status(e.status || 400).json({ error: e.message || 'Не удалось создать группу.' }); }
 });
 app.get('/api/groups/:id', requireAuth, (req, res) => {
@@ -493,6 +649,71 @@ app.post('/api/groups/:id/role',requireAuth,(req,res)=>{const gid=Number(req.par
 app.delete('/api/groups/:id/members/:userId',requireAuth,(req,res)=>{const gid=Number(req.params.id),actor=req.session.userId,target=Number(req.params.userId),ar=groupRole(gid,actor),tr=groupRole(gid,target);if(!tr)return res.status(404).json({error:'Участник не найден.'});if(actor!==target&&!(ar==='owner'||(ar==='admin'&&tr==='member')))return res.status(403).json({error:'Недостаточно прав.'});if(tr==='owner')return res.status(400).json({error:'Владелец не может выйти, пока не удалит группу.'});db.prepare('DELETE FROM group_members WHERE group_id=? AND user_id=?').run(gid,target);res.json({ok:true});});
 app.delete('/api/groups/:id',requireAuth,(req,res)=>{const gid=Number(req.params.id);if(groupRole(gid,req.session.userId)!=='owner')return res.status(403).json({error:'Удалить группу может только владелец.'});db.prepare('DELETE FROM groups WHERE id=?').run(gid);res.json({ok:true});});
 
+// Member timeline, private interactions, discovery and safety controls.
+app.get('/api/timeline',requireAuth,(req,res)=>{
+ const me=req.session.userId,filter=req.query.filter==='friends'?'friends':'all',page=Math.max(0,Math.min(100,Number.parseInt(req.query.page,10)||0)),pageSize=20,offset=page*pageSize;
+ const friendClause=`EXISTS(SELECT 1 FROM friends f WHERE f.status='accepted' AND ((f.from_user=? AND f.to_user=p.user_id) OR (f.from_user=p.user_id AND f.to_user=?)))`;
+ const visibility=filter==='friends'?`(p.user_id=? OR (p.visibility IN ('public','friends') AND ${friendClause}))`:`(p.user_id=? OR (p.visibility='public' AND u.hidden=0) OR (p.visibility IN ('public','friends') AND ${friendClause}))`;
+ const blocked=`NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.blocker_id=? AND b.blocked_id=p.user_id) OR (b.blocker_id=p.user_id AND b.blocked_id=?))`;
+ const params=[me,me,me,me,me];
+ const total=db.prepare(`SELECT COUNT(*) n FROM posts p JOIN users u ON u.id=p.user_id WHERE ${visibility} AND ${blocked}`).get(...params).n;
+ const items=db.prepare(`SELECT p.id,p.user_id,p.body,p.media,p.visibility,p.created_at,u.name,u.username,u.avatar,u.hidden,
+  (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id=p.id) likes_count,
+  EXISTS(SELECT 1 FROM post_reactions r WHERE r.post_id=p.id AND r.user_id=?) liked,
+  EXISTS(SELECT 1 FROM saved_posts s WHERE s.post_id=p.id AND s.user_id=?) saved,
+  (SELECT COUNT(*) FROM post_comments c WHERE c.post_id=p.id) comments_count
+  FROM posts p JOIN users u ON u.id=p.user_id WHERE ${visibility} AND ${blocked}
+  ORDER BY p.id DESC LIMIT ? OFFSET ?`).all(me,me,...params,pageSize,offset);
+ res.json({items,page,total,hasMore:offset+items.length<total,filter});
+});
+app.post('/api/timeline/posts',requireAuth,upload.single('image'),async(req,res)=>{
+ const me=req.session.userId,body=safe(req.body.body,5000),visibility=['public','friends','private'].includes(req.body.visibility)?req.body.visibility:'friends';
+ if(!body&&!req.file)return res.status(400).json({error:'Добавьте текст или фотографию.'});
+ try{const media=req.file?await saveImage(req.file,'post'):null;const result=db.prepare('INSERT INTO posts(user_id,body,media,visibility) VALUES(?,?,?,?)').run(me,body,media,visibility);res.json({id:Number(result.lastInsertRowid)});}
+ catch(e){res.status(e.status||400).json({error:e.message||'Не удалось опубликовать пост.'});}
+});
+app.delete('/api/timeline/posts/:id',requireAuth,(req,res)=>{
+ const row=db.prepare('SELECT id,media FROM posts WHERE id=? AND user_id=?').get(Number(req.params.id),req.session.userId);if(!row)return res.status(404).json({error:'Пост не найден.'});
+ db.prepare('DELETE FROM posts WHERE id=?').run(row.id);if(row.media){const file=path.basename(row.media);if(file.startsWith('post-'))fs.rm(path.join(UPLOAD_DIR,file),{force:true},()=>{});}res.json({ok:true});
+});
+app.post('/api/timeline/posts/:id/like',requireAuth,(req,res)=>{
+ const me=req.session.userId,id=Number(req.params.id),post=db.prepare('SELECT * FROM posts WHERE id=?').get(id);if(!canViewPost(post,me))return res.status(404).json({error:'Пост недоступен.'});
+ const old=db.prepare('SELECT 1 FROM post_reactions WHERE post_id=? AND user_id=?').get(id,me);
+ if(old)db.prepare('DELETE FROM post_reactions WHERE post_id=? AND user_id=?').run(id,me);else{db.prepare('INSERT INTO post_reactions(post_id,user_id) VALUES(?,?)').run(id,me);if(post.user_id!==me)notify(post.user_id,'post_reaction',id,'Кому-то понравился ваш пост.');}
+ res.json({liked:!old,likesCount:db.prepare('SELECT COUNT(*) n FROM post_reactions WHERE post_id=?').get(id).n});
+});
+app.get('/api/timeline/posts/:id/comments',requireAuth,(req,res)=>{
+ const id=Number(req.params.id),post=db.prepare('SELECT * FROM posts WHERE id=?').get(id);if(!canViewPost(post,req.session.userId))return res.status(404).json({error:'Пост недоступен.'});
+ const comments=db.prepare(`SELECT * FROM (SELECT c.id,c.body,c.created_at,u.id user_id,u.name,u.username,u.avatar FROM post_comments c JOIN users u ON u.id=c.user_id WHERE c.post_id=? ORDER BY c.id DESC LIMIT 50) ORDER BY id`).all(id);res.json({comments});
+});
+app.post('/api/timeline/posts/:id/comments',requireAuth,(req,res)=>{
+ const me=req.session.userId,id=Number(req.params.id),body=safe(req.body.body,1000),post=db.prepare('SELECT * FROM posts WHERE id=?').get(id);if(!canViewPost(post,me))return res.status(404).json({error:'Пост недоступен.'});
+ if(!body)return res.status(400).json({error:'Комментарий не может быть пустым.'});if(!rateLimit(ipLimiter,`post-comment:${me}:${id}`,20,10*60000))return res.status(429).json({error:'Слишком много комментариев. Попробуйте позже.'});
+ const result=db.prepare('INSERT INTO post_comments(post_id,user_id,body) VALUES(?,?,?)').run(id,me,body),comment=db.prepare('SELECT c.id,c.body,c.created_at,u.id user_id,u.name,u.username,u.avatar FROM post_comments c JOIN users u ON u.id=c.user_id WHERE c.id=?').get(Number(result.lastInsertRowid));
+ if(post.user_id!==me)notify(post.user_id,'post_comment',id,'Новый комментарий к вашему посту.');res.json({comment});
+});
+app.post('/api/timeline/posts/:id/save',requireAuth,(req,res)=>{
+ const me=req.session.userId,id=Number(req.params.id),post=db.prepare('SELECT * FROM posts WHERE id=?').get(id);if(!canViewPost(post,me))return res.status(404).json({error:'Пост недоступен.'});
+ const old=db.prepare('SELECT 1 FROM saved_posts WHERE user_id=? AND post_id=?').get(me,id);if(old)db.prepare('DELETE FROM saved_posts WHERE user_id=? AND post_id=?').run(me,id);else db.prepare('INSERT INTO saved_posts(user_id,post_id) VALUES(?,?)').run(me,id);
+ res.json({saved:!old});
+});
+app.get('/api/saved-posts',requireAuth,(req,res)=>{
+ const me=req.session.userId,items=db.prepare(`SELECT p.id,p.user_id,p.body,p.media,p.visibility,p.created_at,u.name,u.username,u.avatar,
+  (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id=p.id) likes_count,
+  EXISTS(SELECT 1 FROM post_reactions r WHERE r.post_id=p.id AND r.user_id=?) liked,1 saved,
+  (SELECT COUNT(*) FROM post_comments c WHERE c.post_id=p.id) comments_count
+  FROM saved_posts s JOIN posts p ON p.id=s.post_id JOIN users u ON u.id=p.user_id WHERE s.user_id=? ORDER BY s.created_at DESC LIMIT 100`).all(me,me).filter(p=>canViewPost(p,me));res.json({items});
+});
+app.post('/api/reports',requireAuth,(req,res)=>{
+ const me=req.session.userId,postId=Number(req.body.postId)||null,targetId=Number(req.body.userId)||null,reason=['spam','harassment','unsafe','other'].includes(req.body.reason)?req.body.reason:'other';
+ if(!postId&&!targetId)return res.status(400).json({error:'Выберите публикацию или профиль.'});
+ if(targetId===me)return res.status(400).json({error:'Нельзя пожаловаться на собственный профиль.'});
+ if(postId){const post=db.prepare('SELECT * FROM posts WHERE id=?').get(postId);if(!canViewPost(post,me))return res.status(404).json({error:'Публикация не найдена.'});}
+ if(targetId&&!db.prepare('SELECT 1 FROM users WHERE id=?').get(targetId))return res.status(404).json({error:'Профиль не найден.'});
+ if(!rateLimit(ipLimiter,`report:${me}`,5,60*60000))return res.status(429).json({error:'Лимит жалоб достигнут. Попробуйте позже.'});
+ db.prepare('INSERT INTO reports(reporter_id,target_user_id,post_id,reason) VALUES(?,?,?,?)').run(me,targetId,postId,reason);res.json({ok:true});
+});
+
 // Interest tabs. Reddit uses OAuth; VK uses its official wall.get endpoint.
 function interestsFrom(bio) {
  const lower=String(bio||'').toLowerCase(),found=[];
@@ -500,8 +721,8 @@ function interestsFrom(bio) {
  return found.slice(0,6);
 }
 app.get('/api/feed',requireAuth,(req,res)=>{
- const me=req.session.userId,user=db.prepare('SELECT bio FROM users WHERE id=?').get(me),matched=interestsFrom(user.bio);
- for(const it of matched){ db.prepare('INSERT OR IGNORE INTO feed_tabs(user_id,title) VALUES(?,?)').run(me,it.title); const tab=db.prepare('SELECT id FROM feed_tabs WHERE user_id=? AND title=?').get(me,it.title); const count=db.prepare('SELECT COUNT(*) n FROM feed_sources WHERE tab_id=?').get(tab.id).n; if(!count){db.prepare('INSERT OR IGNORE INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,'reddit',it.reddit);db.prepare('INSERT OR IGNORE INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,'vk',it.vk);} }
+ const me=req.session.userId,user=db.prepare('SELECT bio FROM users WHERE id=?').get(me),bioMatches=interestsFrom(user.bio),chosen=userInterests(me).map(title=>({title,...(interestFeedMap[title]||{})})),matched=[...bioMatches,...chosen.filter(x=>!bioMatches.some(y=>y.title===x.title))];
+ for(const it of matched){ db.prepare('INSERT OR IGNORE INTO feed_tabs(user_id,title) VALUES(?,?)').run(me,it.title); const tab=db.prepare('SELECT id FROM feed_tabs WHERE user_id=? AND title=?').get(me,it.title); const count=db.prepare('SELECT COUNT(*) n FROM feed_sources WHERE tab_id=?').get(tab.id).n; if(!count){if(it.reddit)db.prepare('INSERT OR IGNORE INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,'reddit',it.reddit);if(it.vk)db.prepare('INSERT OR IGNORE INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,'vk',it.vk);} }
  const tabs=db.prepare('SELECT * FROM feed_tabs WHERE user_id=? ORDER BY id').all(me).map(t=>({...t,sources:db.prepare('SELECT * FROM feed_sources WHERE tab_id=?').all(t.id)})); res.json({tabs,matched:matched.map(x=>x.title)});
 });
 app.post('/api/feed/tabs',requireAuth,(req,res)=>{const title=safe(req.body.title,40);if(title.length<2)return res.status(400).json({error:'Название подборки должно быть не короче двух символов.'});try{const r=db.prepare('INSERT INTO feed_tabs(user_id,title) VALUES(?,?)').run(req.session.userId,title);res.json({id:Number(r.lastInsertRowid)});}catch{res.status(409).json({error:'Такая подборка уже есть.'});}});
@@ -564,7 +785,7 @@ app.post('/api/assistant',requireAuth,async(req,res)=>{
 // Call records (signaling media flows peer-to-peer through WebRTC).
 app.get('/api/calls/:id',requireAuth,(req,res)=>{const id=req.params.id,c=db.prepare('SELECT * FROM calls WHERE id=? AND (from_user=? OR to_user=?)').get(id,req.session.userId,req.session.userId);c?res.json({call:c}):res.status(404).json({error:'Звонок не найден.'});});
 app.get('/api/config',requireAuth,(req,res)=>res.json({iceServers:[{urls:'stun:stun.l.google.com:19302'},...(process.env.TURN_URL?[{urls:process.env.TURN_URL,username:process.env.TURN_USERNAME||'',credential:process.env.TURN_CREDENTIAL||''}]:[])]}));
-app.post('/api/sound',requireAuth,(req,res)=>{req.session.sound=!!req.body.enabled;res.json({enabled:req.session.sound});});
+app.post('/api/sound',requireAuth,(req,res)=>{const enabled=!!req.body.enabled;req.session.sound=enabled;db.prepare('UPDATE user_settings SET sound_enabled=? WHERE user_id=?').run(enabled?1:0,req.session.userId);res.json({enabled});});
 
 // Russian-language privacy page and SPA routes.
 app.get('/privacy', (req,res)=>res.sendFile(path.join(ROOT,'public','index.html')));
@@ -631,12 +852,16 @@ async function seed(){
  const alice=Number(insert.run('Алиса','alisa','alisa@krug.local',hash,'Люблю программирование, игры и фотографию. Делаю небольшие веб-проекты.').lastInsertRowid);
  const boris=Number(insert.run('Борис','boris','boris@krug.local',hash,'Играю, слушаю музыку и изучаю дизайн.').lastInsertRowid);
  const mira=Number(insert.run('Мира','mira','mira@krug.local',hash,'Читаю книги, путешествую и снимаю фото.').lastInsertRowid);
+ const addSettings=db.prepare('INSERT INTO user_settings(user_id,onboarding_completed) VALUES(?,1)');for(const id of [alice,boris,mira])addSettings.run(id);
+ const addInterest=db.prepare('INSERT INTO user_interests(user_id,interest) VALUES(?,?)');for(const [id,items] of [[alice,['Технологии','Игры','Фотография']],[boris,['Игры','Дизайн']],[mira,['Книги','Путешествия','Фотография']]])for(const interest of items)addInterest.run(id,interest);
  db.prepare("INSERT INTO friends(from_user,to_user,status) VALUES(?,?,'accepted'),(?,?,'accepted')").run(alice,boris,boris,alice);
  db.prepare("INSERT INTO messages(sender_id,recipient_id,body,created_at,read_at) VALUES(?,?,? ,datetime('now','-20 minutes'),datetime('now')),(?,?,?,datetime('now','-15 minutes'),NULL),(?,?,?,datetime('now','-8 minutes'),NULL)").run(alice,boris,'Привет! Добро пожаловать в Pulse 🙂',boris,alice,'Спасибо! Уже посмотрел подборки.',alice,boris,'Как тебе новый проект?');
  const g=Number(db.prepare('INSERT INTO groups(name,description,visibility,owner_id) VALUES(?,?,?,?)').run('Креативная мастерская','Обсуждаем идеи, игры и небольшие проекты.','open',alice).lastInsertRowid);
+ db.prepare('INSERT INTO group_interests(group_id,interest) VALUES(?,?),(?,?)').run(g,'Игры',g,'Дизайн');
  db.prepare("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner'),(?,?,'member')").run(g,alice,g,boris);
  db.prepare("INSERT INTO messages(sender_id,group_id,body) VALUES(?,?,?),(?,?,?)").run(alice,g,'Добро пожаловать в нашу группу!',boris,g,'Привет всем!');
  db.prepare('INSERT INTO stories(user_id,body,kind,expires_at) VALUES(?,?,?,?),(?,?,?,?)').run(alice,'Первый день в Pulse ✨','text',Date.now()+86400000,boris,'Делаю что-то новое сегодня','text',Date.now()+86400000);
+ const addPost=db.prepare('INSERT INTO posts(user_id,body,visibility) VALUES(?,?,?)');const alicePost=Number(addPost.run(alice,'Запустила первый проект на Pulse. Собираю идеи для следующего — что вы сейчас изучаете?','friends').lastInsertRowid);addPost.run(boris,'Сегодня попробовал новый стиль для небольшого игрового проекта. Фиолетовый с лаймом неожиданно хорошо сочетается.','friends');addPost.run(mira,'Нашла тихое место для чтения и прогулок. Сохранила несколько маршрутов на выходные.','public');db.prepare('INSERT INTO post_reactions(post_id,user_id) VALUES(?,?)').run(alicePost,boris);db.prepare('INSERT INTO post_comments(post_id,user_id,body) VALUES(?,?,?)').run(alicePost,boris,'Расскажи, когда появится демо!');
  db.prepare("INSERT INTO friends(from_user,to_user,status) VALUES(?,?,'pending')").run(mira,alice);
 }
 setInterval(()=>{db.prepare('DELETE FROM stories WHERE expires_at<=?').run(Date.now());db.prepare('DELETE FROM sessions WHERE expires<?').run(Date.now());db.prepare('DELETE FROM email_codes WHERE expires_at<?').run(Date.now());},60*60*1000).unref();
