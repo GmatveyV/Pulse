@@ -235,14 +235,8 @@ const activeCalls = new Map();
 const callTimers = new Map();
 const emailLimiter = new Map();
 const ipLimiter = new Map();
-const feedCache = new Map();
-const interestMap = {
- 'программ': ['Программирование', 'programming', 'technology'], 'код': ['Программирование', 'programming', 'technology'], 'разработ': ['Программирование', 'programming', 'technology'], 'айти': ['Технологии', 'technology', 'technology'],
- 'игр': ['Игры', 'gaming', 'technology'], 'геймер': ['Игры', 'gaming', 'technology'], 'кино': ['Кино', 'movies', 'entertainment'], 'фильм': ['Кино', 'movies', 'entertainment'], 'музык': ['Музыка', 'Music', 'entertainment'], 'фото': ['Фотография', 'photography', 'entertainment'], 'путеше': ['Путешествия', 'travel', 'travel'], 'книг': ['Книги', 'books', 'entertainment'], 'спорт': ['Спорт', 'sports', 'sports'], 'дизайн': ['Дизайн', 'design', 'technology'], 'искусств': ['Искусство', 'Art', 'entertainment'], 'наук': ['Наука', 'science', 'science'], 'кулин': ['Кулинария', 'Cooking', 'food'], 'животн': ['Животные', 'AnimalsBeingBros', 'animals']
-};
-const interestFeedMap = {
- 'Технологии':{reddit:'technology'},'Игры':{reddit:'gaming'},'Музыка':{reddit:'Music'},'Кино':{reddit:'movies'},'Спорт':{reddit:'sports'},'Искусство':{reddit:'Art'},'Дизайн':{reddit:'design'},'Наука':{reddit:'science'},'Книги':{reddit:'books'},'Путешествия':{reddit:'travel'},'Фотография':{reddit:'photography'},'Кулинария':{reddit:'Cooking'}
-};
+const collections = require('./collections/service').createCollections(db);
+const {identify: interestId} = require('./migrations/001-collections');
 const nowSql = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 const safe = (v, max = 1000) => String(v ?? '').trim().slice(0, max);
 const publicUser = (u, hidden = false) => ({ id: u.id, name: u.name, username: u.username, avatar: u.avatar, bio: hidden ? '' : u.bio, hidden: !!u.hidden });
@@ -252,7 +246,6 @@ const friendStatus = (a, b) => {
  if (!row || row.status === 'declined') return 'none'; if (row.status === 'accepted') return 'friends'; return row.from_user === a ? 'outgoing' : 'incoming';
 };
 const isBlocked = (a, b) => !!db.prepare('SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)').get(a, b, b, a);
-const INTEREST_OPTIONS = ['Технологии','Игры','Музыка','Кино','Спорт','Искусство','Дизайн','Наука','Книги','Путешествия','Фотография','Кулинария'];
 const settingsFor = userId => {
  db.prepare('INSERT OR IGNORE INTO user_settings(user_id) VALUES(?)').run(userId);
  return db.prepare('SELECT * FROM user_settings WHERE user_id=?').get(userId);
@@ -260,7 +253,7 @@ const settingsFor = userId => {
 const userInterests = userId => db.prepare('SELECT interest FROM user_interests WHERE user_id=? ORDER BY interest').all(userId).map(x => x.interest);
 const settingsDto = userId => {
  const s = settingsFor(userId);
- return { dmPolicy:s.dm_policy, storyVisibility:s.story_visibility, notifyMessages:!!s.notify_messages, notifySocial:!!s.notify_social, soundEnabled:!!s.sound_enabled, quietEnabled:!!s.quiet_enabled, quietStart:s.quiet_start, quietEnd:s.quiet_end, onboardingCompleted:!!s.onboarding_completed, interests:userInterests(userId) };
+ return { dmPolicy:s.dm_policy, storyVisibility:s.story_visibility, notifyMessages:!!s.notify_messages, notifySocial:!!s.notify_social, soundEnabled:!!s.sound_enabled, quietEnabled:!!s.quiet_enabled, quietStart:s.quiet_start, quietEnd:s.quiet_end, onboardingCompleted:!!s.onboarding_completed, interests:userInterests(userId), interestCatalog:collections.catalog };
 };
 const canViewPost = (post, viewer) => {
  if (!post || isBlocked(viewer, post.user_id)) return false;
@@ -432,6 +425,7 @@ app.get('/api/me', requireAuth, (req, res) => {
 app.get('/api/settings', requireAuth, (req,res) => res.json({settings:settingsDto(req.session.userId)}));
 app.put('/api/settings', requireAuth, (req,res) => {
  const id=req.session.userId,current=settingsFor(id),body=req.body||{};
+ if(body.interests!==undefined){try{collections.validate(body.interests);}catch(e){return res.status(400).json({error:e.message});}}
  const dmPolicy=['friends','none'].includes(body.dmPolicy)?body.dmPolicy:current.dm_policy;
  const storyVisibility=['friends','public'].includes(body.storyVisibility)?body.storyVisibility:current.story_visibility;
  const asBool=(value,fallback)=>value===true||value==='true'||value==='on'||value===1?1:value===false||value==='false'||value===0?0:fallback;
@@ -440,10 +434,7 @@ app.put('/api/settings', requireAuth, (req,res) => {
  const completed=asBool(body.onboardingCompleted,current.onboarding_completed);
  db.prepare(`UPDATE user_settings SET dm_policy=?,story_visibility=?,notify_messages=?,notify_social=?,sound_enabled=?,quiet_enabled=?,quiet_start=?,quiet_end=?,onboarding_completed=? WHERE user_id=?`).run(
   dmPolicy,storyVisibility,asBool(body.notifyMessages,current.notify_messages),asBool(body.notifySocial,current.notify_social),asBool(body.soundEnabled,current.sound_enabled),asBool(body.quietEnabled,current.quiet_enabled),quietStart,quietEnd,completed,id);
- if(Array.isArray(body.interests)){
-  const interests=[...new Set(body.interests.map(x=>safe(x,40)).filter(x=>INTEREST_OPTIONS.includes(x)))].slice(0,8);
-  const replace=db.transaction(()=>{db.prepare('DELETE FROM user_interests WHERE user_id=?').run(id);const insert=db.prepare('INSERT INTO user_interests(user_id,interest) VALUES(?,?)');for(const interest of interests)insert.run(id,interest);});replace();
- }
+ if(Array.isArray(body.interests)) collections.set(id, body.interests);
  res.json({settings:settingsDto(id)});
 });
 
@@ -457,8 +448,13 @@ app.put('/api/profile', requireAuth, upload.single('avatar'), async (req, res) =
   if (conflict) return res.status(409).json({ error: 'Этот юзернейм уже занят.' });
   if(db.prepare('SELECT 1 FROM users WHERE name=? COLLATE NOCASE AND id<>?').get(name,current.id))return res.status(409).json({error:'Это имя уже занято. Выберите другое.'});
   const avatar = req.file ? await saveImage(req.file, 'avatar') : current.avatar;
-  db.prepare('UPDATE users SET name=?,username=?,bio=?,hidden=?,avatar=? WHERE id=?').run(name, username, bio, hidden ? 1 : 0, avatar, current.id);
-  res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id=?').get(current.id)) });
+  // An unchanged bio must not resurrect an explicitly removed interest.
+  const picks=collections.profilePicks(current.id,req.body.interestIds===undefined?undefined:JSON.parse(req.body.interestIds),current.bio,bio);
+  db.transaction(()=>{
+   db.prepare('UPDATE users SET name=?,username=?,bio=?,hidden=?,avatar=? WHERE id=?').run(name,username,bio,hidden?1:0,avatar,current.id);
+   collections.set(current.id,picks);
+  })();
+  res.json({ user: publicUser(db.prepare('SELECT * FROM users WHERE id=?').get(current.id)), settings:settingsDto(current.id) });
  } catch (e) { res.status(e.status || 400).json({ error: e.message || 'Не удалось сохранить профиль.' }); }
 });
 app.get('/api/users/search', requireAuth, (req, res) => {
@@ -626,7 +622,7 @@ app.get('/api/groups', requireAuth, (req, res) => {
 });
 app.post('/api/groups', requireAuth, upload.single('avatar'), async (req, res) => {
  const name = safe(req.body.name, 80), description = safe(req.body.description, 500), visibility = req.body.visibility === 'closed' ? 'closed' : 'open'; if (!name) return res.status(400).json({ error: 'Введите название группы.' });
- try { const avatar = req.file ? await saveImage(req.file, 'group') : null;const topics=[...new Set(safe(req.body.interests,200).split(/[,;]/).map(x=>INTEREST_OPTIONS.find(i=>i.toLowerCase()===x.trim().toLowerCase())).filter(Boolean))].slice(0,4); const create = db.transaction(() => { const g = db.prepare('INSERT INTO groups(name,description,avatar,visibility,owner_id) VALUES(?,?,?,?,?)').run(name,description,avatar,visibility,req.session.userId); db.prepare("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner')").run(g.lastInsertRowid,req.session.userId);const add=db.prepare('INSERT OR IGNORE INTO group_interests(group_id,interest) VALUES(?,?)');for(const topic of topics)add.run(g.lastInsertRowid,topic);return Number(g.lastInsertRowid); }); res.json({ id: create() }); }
+ try { const avatar = req.file ? await saveImage(req.file, 'group') : null;const topics=[...new Set(safe(req.body.interests,200).split(/[,;]/).map(x=>interestId(x.trim())).filter(Boolean))].slice(0,4); const create = db.transaction(() => { const g = db.prepare('INSERT INTO groups(name,description,avatar,visibility,owner_id) VALUES(?,?,?,?,?)').run(name,description,avatar,visibility,req.session.userId); db.prepare("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner')").run(g.lastInsertRowid,req.session.userId);const add=db.prepare('INSERT OR IGNORE INTO group_interests(group_id,interest) VALUES(?,?)');for(const topic of topics)add.run(g.lastInsertRowid,topic);return Number(g.lastInsertRowid); }); res.json({ id: create() }); }
  catch(e) { res.status(e.status || 400).json({ error: e.message || 'Не удалось создать группу.' }); }
 });
 app.get('/api/groups/:id', requireAuth, (req, res) => {
@@ -714,63 +710,9 @@ app.post('/api/reports',requireAuth,(req,res)=>{
  db.prepare('INSERT INTO reports(reporter_id,target_user_id,post_id,reason) VALUES(?,?,?,?)').run(me,targetId,postId,reason);res.json({ok:true});
 });
 
-// Interest tabs. Reddit uses OAuth; VK uses its official wall.get endpoint.
-function interestsFrom(bio) {
- const lower=String(bio||'').toLowerCase(),found=[];
- for(const [key,val] of Object.entries(interestMap)) if(lower.includes(key)&&!found.some(x=>x.title===val[0])) found.push({title:val[0],reddit:val[1],vk:val[2]});
- return found.slice(0,6);
-}
-app.get('/api/feed',requireAuth,(req,res)=>{
- const me=req.session.userId,user=db.prepare('SELECT bio FROM users WHERE id=?').get(me),bioMatches=interestsFrom(user.bio),chosen=userInterests(me).map(title=>({title,...(interestFeedMap[title]||{})})),matched=[...bioMatches,...chosen.filter(x=>!bioMatches.some(y=>y.title===x.title))];
- for(const it of matched){ db.prepare('INSERT OR IGNORE INTO feed_tabs(user_id,title) VALUES(?,?)').run(me,it.title); const tab=db.prepare('SELECT id FROM feed_tabs WHERE user_id=? AND title=?').get(me,it.title); const count=db.prepare('SELECT COUNT(*) n FROM feed_sources WHERE tab_id=?').get(tab.id).n; if(!count){if(it.reddit)db.prepare('INSERT OR IGNORE INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,'reddit',it.reddit);if(it.vk)db.prepare('INSERT OR IGNORE INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,'vk',it.vk);} }
- const tabs=db.prepare('SELECT * FROM feed_tabs WHERE user_id=? ORDER BY id').all(me).map(t=>({...t,sources:db.prepare('SELECT * FROM feed_sources WHERE tab_id=?').all(t.id)})); res.json({tabs,matched:matched.map(x=>x.title)});
-});
-app.post('/api/feed/tabs',requireAuth,(req,res)=>{const title=safe(req.body.title,40);if(title.length<2)return res.status(400).json({error:'Название подборки должно быть не короче двух символов.'});try{const r=db.prepare('INSERT INTO feed_tabs(user_id,title) VALUES(?,?)').run(req.session.userId,title);res.json({id:Number(r.lastInsertRowid)});}catch{res.status(409).json({error:'Такая подборка уже есть.'});}});
-app.put('/api/feed/tabs/:id',requireAuth,(req,res)=>{const title=safe(req.body.title,40);const r=db.prepare('UPDATE feed_tabs SET title=? WHERE id=? AND user_id=?').run(title,Number(req.params.id),req.session.userId);r.changes?res.json({ok:true}):res.status(404).json({error:'Подборка не найдена.'});});
-app.delete('/api/feed/tabs/:id',requireAuth,(req,res)=>{const r=db.prepare('DELETE FROM feed_tabs WHERE id=? AND user_id=?').run(Number(req.params.id),req.session.userId);r.changes?res.json({ok:true}):res.status(404).json({error:'Подборка не найдена.'});});
-app.post('/api/feed/tabs/:id/sources',requireAuth,(req,res)=>{
- const tab=db.prepare('SELECT * FROM feed_tabs WHERE id=? AND user_id=?').get(Number(req.params.id),req.session.userId);if(!tab)return res.status(404).json({error:'Подборка не найдена.'});const kind=req.body.kind==='vk'?'vk':'reddit',source=safe(req.body.source,100).replace(/^r\//,'');
- if(!/^[\w.-]{2,80}$/.test(source))return res.status(400).json({error:'Укажите корректное имя subreddit или короткий адрес сообщества VK.'});try{db.prepare('INSERT INTO feed_sources(tab_id,kind,source) VALUES(?,?,?)').run(tab.id,kind,source);res.json({ok:true});}catch{res.status(409).json({error:'Источник уже добавлен.'});}
-});
-app.delete('/api/feed/sources/:id',requireAuth,(req,res)=>{const r=db.prepare('DELETE FROM feed_sources WHERE id IN (SELECT fs.id FROM feed_sources fs JOIN feed_tabs t ON t.id=fs.tab_id WHERE fs.id=? AND t.user_id=?)').run(Number(req.params.id),req.session.userId);r.changes?res.json({ok:true}):res.status(404).json({error:'Источник не найден.'});});
-let redditToken=null;
-async function getRedditToken(){if(redditToken&&redditToken.expires>Date.now()+60000)return redditToken.value;if(!process.env.REDDIT_CLIENT_ID||!process.env.REDDIT_CLIENT_SECRET||!process.env.REDDIT_USERNAME||!process.env.REDDIT_PASSWORD)throw new Error('Настройте OAuth script-app в .env.');const auth=Buffer.from(`${process.env.REDDIT_CLIENT_ID}:${process.env.REDDIT_CLIENT_SECRET}`).toString('base64');const r=await fetch('https://www.reddit.com/api/v1/access_token',{method:'POST',headers:{Authorization:`Basic ${auth}`,'Content-Type':'application/x-www-form-urlencoded','User-Agent':process.env.REDDIT_USER_AGENT||'KrugSocial/1.0'},body:new URLSearchParams({grant_type:'password',username:process.env.REDDIT_USERNAME,password:process.env.REDDIT_PASSWORD})});if(!r.ok)throw new Error(`Reddit OAuth: ${r.status}`);const j=await r.json();redditToken={value:j.access_token,expires:Date.now()+j.expires_in*1000};return j.access_token;}
-app.get('/api/feed/tabs/:id/posts',requireAuth,async(req,res)=>{
- const tab=db.prepare('SELECT * FROM feed_tabs WHERE id=? AND user_id=?').get(Number(req.params.id),req.session.userId);if(!tab)return res.status(404).json({error:'Подборка не найдена.'});
- const sources=db.prepare('SELECT * FROM feed_sources WHERE tab_id=?').all(tab.id),items=[];let warning='';
- const page=Math.max(0,Math.min(100,Number.parseInt(req.query.page,10)||0)),pageSize=20,start=page*pageSize;
- for(const s of sources){
-  const key=s.kind+':'+s.source,cached=feedCache.get(key);
-  if(cached&&cached.expires>Date.now()){items.push(...cached.items);continue;}
-  try{
-   let found=[];
-   if(s.kind==='reddit'){
-    const token=await getRedditToken();
-    const r=await fetch('https://oauth.reddit.com/r/'+encodeURIComponent(s.source)+'/hot?limit=100',{headers:{Authorization:'Bearer '+token,'User-Agent':process.env.REDDIT_USER_AGENT||'KrugSocial/1.0'}});
-    if(!r.ok)throw new Error('Reddit: '+r.status);
-    const j=await r.json();
-    found=(j.data?.children||[]).map(entry=>{const post=entry.data||{},subreddit=post.subreddit_name_prefixed||'r/'+s.source,author=post.author||'Автор удалён',permalink='https://www.reddit.com'+(post.permalink||''),preview=post.preview?.images?.[0]?.source?.url?.replaceAll('&amp;','&'),image=preview||(post.post_hint==='image'&&post.url?post.url:null);return{title:post.title||'',body:String(post.selftext||''),author,authorUrl:post.author?'https://www.reddit.com/user/'+encodeURIComponent(post.author)+'/':null,authorAvatar:null,source:subreddit,sourceUrl:'https://www.reddit.com/r/'+encodeURIComponent(post.subreddit||s.source),date:new Date(Number(post.created_utc||0)*1000).toISOString(),url:permalink,externalUrl:post.is_self?null:(post.url||null),image,score:Number(post.score)||0,comments:Number(post.num_comments)||0};});
-   }else{
-    if(!process.env.VK_SERVICE_TOKEN)throw new Error('Добавьте сервисный ключ VK в .env.');
-    const vkSource=s.source.replace(/^https?:\/\/(m\.)?vk\.com\//i,'').replace(/^@/,'');
-    const numericSource=/^(?:club|public|id)?(\d+)$/i.exec(vkSource);
-    const vkTarget=numericSource?'owner_id='+(vkSource.toLowerCase().startsWith('id')?numericSource[1]:'-'+numericSource[1]):'domain='+encodeURIComponent(vkSource);
-    const url='https://api.vk.com/method/wall.get?'+vkTarget+'&count=100&extended=1&access_token='+encodeURIComponent(process.env.VK_SERVICE_TOKEN)+'&v=5.199';
-    const r=await fetch(url);if(!r.ok)throw new Error('VK: '+r.status);
-    const j=await r.json();if(j.error)throw new Error(j.error.error_msg);
-    const response=j.response||{},profiles=new Map((response.profiles||[]).map(profile=>[Number(profile.id),profile])),groups=new Map((response.groups||[]).map(group=>[-Number(group.id),group]));
-    found=(response.items||[]).map(post=>{const fromId=Number(post.from_id||post.owner_id||0),person=fromId<0?groups.get(fromId):profiles.get(fromId),author=person?.name||[person?.first_name,person?.last_name].filter(Boolean).join(' ')||s.source,screenName=person?.screen_name||(fromId<0?'club'+Math.abs(fromId):'id'+Math.abs(fromId)),photo=(post.attachments||[]).find(a=>a.type==='photo')?.photo,photoUrl=photo?.sizes?.slice().sort((a,b)=>(b.width||0)*(b.height||0)-(a.width||0)*(a.height||0))[0]?.url,link=(post.attachments||[]).find(a=>a.type==='link')?.link;return{title:'',body:String(post.text||''),author,authorUrl:'https://vk.com/'+encodeURIComponent(screenName),authorAvatar:person?.photo_100||person?.photo_50||person?.photo_200||null,source:'VK · '+s.source,sourceUrl:'https://vk.com/'+encodeURIComponent(s.source),date:new Date(Number(post.date||0)*1000).toISOString(),url:'https://vk.com/wall'+post.owner_id+'_'+post.id,externalUrl:link?.url||null,image:photoUrl||null,score:Number(post.likes?.count)||0,comments:Number(post.comments?.count)||0};}).filter(post=>post.body||post.image||post.externalUrl);
-   }
-   feedCache.set(key,{items:found,expires:Date.now()+20*60000});items.push(...found);
-  }catch(e){warning=warning?warning+' · '+e.message:e.message;}
- }
- if(!items.length){
-  const note=warning||'Публикаций пока нет. Проверьте источники и настройки API в .env.';
-  return res.json({items:[],warning:note,page,total:0,hasMore:false});
- }
- const uniqueItems=Array.from(new Map(items.filter(item=>item.url).map(item=>[item.url,item])).values()).sort((a,b)=>new Date(b.date)-new Date(a.date));
- res.json({items:uniqueItems.slice(start,start+pageSize),warning,page,total:uniqueItems.length,hasMore:start+pageSize<uniqueItems.length});
-});
+// Personalized, authenticated interest collections.
+require('./collections/routes').register(app,requireAuth,collections);
+
 
 // GigaChat server-side proxy. The credential never reaches the browser.
 let gigaToken=null;
@@ -853,11 +795,11 @@ async function seed(){
  const boris=Number(insert.run('Борис','boris','boris@krug.local',hash,'Играю, слушаю музыку и изучаю дизайн.').lastInsertRowid);
  const mira=Number(insert.run('Мира','mira','mira@krug.local',hash,'Читаю книги, путешествую и снимаю фото.').lastInsertRowid);
  const addSettings=db.prepare('INSERT INTO user_settings(user_id,onboarding_completed) VALUES(?,1)');for(const id of [alice,boris,mira])addSettings.run(id);
- const addInterest=db.prepare('INSERT INTO user_interests(user_id,interest) VALUES(?,?)');for(const [id,items] of [[alice,['Технологии','Игры','Фотография']],[boris,['Игры','Дизайн']],[mira,['Книги','Путешествия','Фотография']]])for(const interest of items)addInterest.run(id,interest);
+ for(const [id,topics] of [[alice,['programming','games','visual']],[boris,['games','visual','music']],[mira,['books','travel','visual']]]) collections.set(id,topics);
  db.prepare("INSERT INTO friends(from_user,to_user,status) VALUES(?,?,'accepted'),(?,?,'accepted')").run(alice,boris,boris,alice);
  db.prepare("INSERT INTO messages(sender_id,recipient_id,body,created_at,read_at) VALUES(?,?,? ,datetime('now','-20 minutes'),datetime('now')),(?,?,?,datetime('now','-15 minutes'),NULL),(?,?,?,datetime('now','-8 minutes'),NULL)").run(alice,boris,'Привет! Добро пожаловать в Pulse 🙂',boris,alice,'Спасибо! Уже посмотрел подборки.',alice,boris,'Как тебе новый проект?');
  const g=Number(db.prepare('INSERT INTO groups(name,description,visibility,owner_id) VALUES(?,?,?,?)').run('Креативная мастерская','Обсуждаем идеи, игры и небольшие проекты.','open',alice).lastInsertRowid);
- db.prepare('INSERT INTO group_interests(group_id,interest) VALUES(?,?),(?,?)').run(g,'Игры',g,'Дизайн');
+ db.prepare('INSERT INTO group_interests(group_id,interest) VALUES(?,?),(?,?)').run(g,'games',g,'visual');
  db.prepare("INSERT INTO group_members(group_id,user_id,role) VALUES(?,?,'owner'),(?,?,'member')").run(g,alice,g,boris);
  db.prepare("INSERT INTO messages(sender_id,group_id,body) VALUES(?,?,?),(?,?,?)").run(alice,g,'Добро пожаловать в нашу группу!',boris,g,'Привет всем!');
  db.prepare('INSERT INTO stories(user_id,body,kind,expires_at) VALUES(?,?,?,?),(?,?,?,?)').run(alice,'Первый день в Pulse ✨','text',Date.now()+86400000,boris,'Делаю что-то новое сегодня','text',Date.now()+86400000);

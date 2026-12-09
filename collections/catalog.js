@@ -1,0 +1,22 @@
+'use strict';
+// Seed v1. A trailing * means an explicit word prefix; other terms match whole words.
+// Community handles are candidates, not a waiver of the metadata or post checks.
+const row=(id,title,emoji,aliases,keys,tags,minus,vk,reddit)=>({id,title,emoji,aliases:aliases.split('|'),keys:keys.split('|'),tags:tags.split('|'),minus:minus.split('|'),sources:[{kind:'vk',source:vk},{kind:'reddit',source:reddit}]});
+const topics=[
+ row('programming','Программирование','💻','Технологии|айти|software development','программир*|программист*|разработк* по|разработчик*|исходный код|компилятор*|алгоритм*|javascript|typescript|python|postgresql|software development|software engineering|programming|compiler|debugging|unit test|backend|frontend','programming|javascript|python|разработка|программирование','видеоигр*|игры|геймплей|розыгрыш|gameplay|gaming|футбол*|спорт*|football|video game*|steam sale|змея|python snake','proglib','programming'),
+ row('games','Игры','🎮','гейминг|видеоигры','видеоигр*|игры|играю|играх|геймер*|геймплей|гейминг|игровой обзор|gaming|video game*|gameplay|videogame*|playstation|nintendo|xbox|steam deck','gaming|gameplay|игры|видеоигры','азартн*|ставки на спорт|casino|betting','igromania','gaming'),
+ row('music','Музыка','🎧','музыкант|music','музык*|гитар*|концерт*|альбом*|плейлист*|оркестр*|music|musician*|guitar|album|orchestra|songwriting','music|музыка|альбом','мелодия на звонок|buy streams','theflow','music'),
+ row('cinema','Кино','🎬','кинематограф|фильмы','кино|кинематограф*|кинотеатр*|фильм*|режиссёр*|кинопремьер*|cinema|cinematography|filmmaking|movie*|film festival','movies|film|кино|кинематограф','ставки на оскар|adult movie','kinopoisk','movies'),
+ row('visual','Дизайн и фото','📷','Дизайн|Фотография|Искусство|фото','дизайн*|фотограф*|фото|типографик*|верстка макета|объектив*|graphic design|typography|photograph*|photo editing|illustration','design|photography|дизайн|фото','фото паспорта|passport scan','designcollector','photography'),
+ row('science','Наука и космос','🔭','Наука|астрономия','наук*|научн*|астроном*|астрофизик*|космос*|космическ*|телескоп*|science|scientific|astronomy|astrophysics|telescope|spacecraft|exoplanet*','science|space|наука|космос','гороскоп*|astrology|астролог*','nplusone','space'),
+ row('travel','Путешествия','🧭','туризм|походы','путешеств*|туризм*|туристическ*|пеший маршрут|треккинг|travel*|backpacking|hiking|itinerary','travel|hiking|туризм|путешествия','продажа путёвок|timeshare','travel.ask','travel'),
+ row('books','Книги','📚','литература|чтение','книг*|литератур*|романист*|издательств*|писател*|книжн*|books|book review|literature|novel|novelist|reading list','books|literature|книги|литература','букмекер*|sportsbook','eksmo','books'),
+ row('sport','Спорт','🏃','фитнес|футбол','спорт*|футбол*|хоккей*|марафон*|легкая атлетика|баскетбол*|athletics|sport*|football|basketball|marathon','sports|athletics|спорт|футбол','киберспорт*|букмекер*|sports betting|esports','sportsru','sports'),
+ row('cooking','Кулинария','🍳','готовка|рецепты','кулинар*|рецепт*|выпечк*|приготовлени* блюд*|повар*|cooking|culinary|recipe*|baking|cuisine','cooking|recipe|рецепт|кулинария','рецепт успеха|рецепт от врача|recipe for success','eda','cooking'),
+ row('cars','Авто','🚗','автомобили|машины','автомобил*|автопром*|автосалон*|электромобил*|автомеханик*|automotive|automobile*|cars|electric vehicle|car review','cars|automotive|авто|автомобили','автоматическ* заработ*|car insurance quote','zr_ru','cars'),
+ row('fashion','Мода','🧵','одежда|fashion','мода|моде|моды|подиум*|гардероб*|кутюр*|модельер*|fashion|runway|couture|streetwear','fashion|streetwear|мода|гардероб','промокод на одежду|replica sale','theblueprint','fashion'),
+ row('psychology','Психология','🧠','психотерапия|psychology','психолог*|психотерап*|когнитивн*|эмоциональный интеллект|psychology|psychological|psychotherapy|cognitive science|mental health','psychology|психология|psychotherapy','гадани*|порча|psychic reading','psychologies','psychology'),
+ row('anime','Аниме','🌸','манга|anime','аниме|манга|манги|мангу|мангак*|сёнэн|сейнен|anime|manga|shonen|seinen|ghibli','anime|manga|аниме|манга','хентай|hentai|ecchi','shikimori','anime'),
+ row('finance','Финансы','💰','экономика|инвестиции','финанс*|инвестици*|инфляци*|облигаци*|фондовый рынок|экономик*|economics|finance|inflation|investment*|bond market|equities','finance|investing|финансы|инвестиции','быстрый заработок|сигналы крипт*|guaranteed returns|get rich quick','finamnews','personalfinance')
+];
+module.exports=topics;
